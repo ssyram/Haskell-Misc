@@ -9,6 +9,7 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE FlexibleInstances #-}
+{-# OPTIONS_GHC -Wno-missing-export-lists #-}
 module DevScript where
 import System.Console.GetOpt
     ( getOpt, ArgDescr(..), ArgOrder(Permute), OptDescr(..) )
@@ -24,6 +25,7 @@ import Control.Monad.Writer.Strict (execWriterT)
 import Control.Monad.Identity (Identity(runIdentity))
 import qualified System.Posix.Escape
 import System.Process (callCommand)
+import System.Directory
 import Control.Monad.Reader (ReaderT(runReaderT), MonadReader (..), asks, MonadIO (liftIO))
 import System.FilePath ((</>))
 import Control.Monad.RWS.Class (MonadWriter(..))
@@ -74,6 +76,8 @@ defaultParam_Charon_OutDest :: String
 defaultParam_Charon_OutDest = "charon_out.llbc"
 defaultParam_Charon_LogPath :: String
 defaultParam_Charon_LogPath = "charon.log"
+defaultParam_Charon_OfficialRepo :: String
+defaultParam_Charon_OfficialRepo = "https://github.com/AeneasVerif/charon"
 
 -- Default parameters for Eurydice tool
 defaultParam_Eurydice_ExecPath :: String
@@ -82,9 +86,15 @@ defaultParam_Eurydice_OutDest :: String
 defaultParam_Eurydice_OutDest = "."
 defaultParam_Eurydice_LogPath :: String
 defaultParam_Eurydice_LogPath = "eurydice.log"
+defaultParam_Eurydice_OfficialRepo :: String
+defaultParam_Eurydice_OfficialRepo = "https://github.com/AeneasVerif/eurydice"
 
 defaultParam_OfficalRunShiftPath :: FilePath
 defaultParam_OfficalRunShiftPath = "official_results"
+defaultParam_Krml_OfficialRepo :: String
+defaultParam_Krml_OfficialRepo = "https://github.com/FStarLang/karamel"
+defaultParam_Hax_OfficialRepo :: String
+defaultParam_Hax_OfficialRepo = "https://github.com/AeneasVerif/hax"
 
 ------------------------------------------ Helper Functions ------------------------------------------
 infixl 0 |>
@@ -696,6 +706,176 @@ runSinglar args = do
         liftIO $ putStrLn $ "Warning: more than one singlar file path provided, only the first one " ++ quote path ++ " is considered."
       return $ options { toCharonSinglar_data = Just path }
   runTools options charonCmd eurydiceCmd
+
+{-| A reader context for the setup operations
+
+More concretely, under `path/` the following structure will be created:
+
+> path/
+>   charon/          # Charon tool repository
+>     [hax-dev/]        # Hax repository, possibly linked `../hax`
+>   eurydice/        # Eurydice tool repository
+>     [charon/]         # Charon repository, possibly linked `../charon`
+>     [krml/]           # KaRaMeL repository, possibly linked `../krml`
+>   krml/            # KaRaMeL repository
+>   hax/             # Hax repository
+
+For Eurydice to be setup, the guide will be executed
+-}
+class SetupCtx a where
+  -- | To get the setup target path, where ALL tools *to be dev* will be placed
+  --   Notably, this is an ABSOLUTE path
+  setupCtx_ABSpath :: a -> FilePath
+  -- | To get the setup Charon repository URL
+  setupCtx_repo_Charon :: a -> Maybe String
+  -- | To get the setup Eurydice repository URL
+  --   If Charon & Krml are NOT provided, use the default settings
+  --   Otherwise, Charon / Krml will be registered as a part of Eurydice
+  setupCtx_repo_Eurydice :: a -> Maybe String
+  -- | To get the setup KaRaMeL repository URL
+  setupCtx_repo_Krml :: a -> Maybe String
+  -- | To get the setup Hax repository URL, may not be provided
+  --   If this is provided, the Hax will be registered as a part of Charon
+  setupCtx_repo_Hax :: a -> Maybe String
+  -- | Whether to setup the full KaRaMeL, not just for Eurydice
+  setupCtx_fullKrmlSetup :: a -> Bool
+  -- | Whether to force Hax setup in Charon, instead of just printing a warning
+  setupCtx_forceHaxSetupInCharon :: a -> Bool
+
+-- | Call the `make` command with the existing stuff
+--   In macOS, if the `make` version is too old, one should call `gmake`
+--   Otherwise, just `make`
+callMake :: (MonadIO m, ToShellCommand a) => a -> m ()
+callMake args = liftIO $ do
+  -- Check if gmake is available (common on macOS where make might be too old)
+  gMakeExists <- findExecutable "gmake"
+  makeCmd <- case gMakeExists of
+    Just _ -> return "gmake"
+    Nothing -> return "make"
+
+  let cmd = unwords [ makeCmd, toShellCommand args ]
+  putStrLn $ "Running make command: " ++ cmd
+  callCommand cmd
+
+instance ToShellCommand String where
+  toShellCommand :: String -> String
+  toShellCommand = shellEscape
+instance ToShellCommand [String] where
+  toShellCommand :: [String] -> String
+  toShellCommand args = unwords (map shellEscape args)
+
+
+{- Official setup guide for Eurydice from the given repository URL
+
+# Step 1: install OCaml environment. Follow instructions, reload your shell, and make sure
+# `eval $(opam env)` has been suitably added to your shell profile.
+sudo apt install opam cargo # or brew on OSX
+opam init
+
+# Step 2: clone eurydice
+git clone https://github.com/AeneasVerif/eurydice
+cd eurydice
+
+# Step 3: install dependent projects
+# This will clone karamel, charon and libcrux. If you intend to also develop on one of these
+# projects, you can symlink your working copy (e.g. `ln -s ../my-charon charon`) instead.
+# Note: the invocation for karamel might fail, in which case you want to install all the packages
+# in the `depends` field of karamel.opam except fstar. At the time of writing, this means typing:
+# opam install ocamlfind batteries zarith stdint yojson ocamlbuild fileutils menhir pprint ulex process fix visitors wasm ppx_deriving ppx_deriving_yojson uucp
+make setup-karamel
+make setup-charon
+make setup-libcrux
+
+# Step 4: ready!
+make test
+-}
+runSetup_Eurydice :: (SetupCtx a, MonadIO m, MonadReader a m) => m ()
+runSetup_Eurydice = asks setupCtx_repo_Eurydice >>= \case
+  Nothing -> do liftIO $ putStrLn "Eurydice setup skipped."
+                return ()
+  Just eurydiceRepo -> do {
+    path <- asks setupCtx_ABSpath;
+    liftIO $ do {
+      putStrLn $ "Setting up Eurydice from repository: " ++ eurydiceRepo;
+      callCommand $ unwords
+        [ "git clone"
+        , shellEscape eurydiceRepo
+        , shellEscape (path </> "eurydice")
+        ];
+      setCurrentDirectory (path </> "eurydice")
+    };
+
+    checkAddOfficialRemote eurydiceRepo defaultParam_Eurydice_OfficialRepo;
+
+    asks setupCtx_repo_Krml >>= \case {
+      Nothing -> callMake "setup-karamel";
+      Just krmlRepo -> liftIO $ do {
+        putStrLn $ "Setting up KaRaMeL from repository: " ++ krmlRepo;
+        createFileLink (".." </> "karamel") (path </> "eurydice" </> "karamel");
+        callCommand "opam install --deps-only .";
+        callMake "lib/AutoConfig.ml"
+      }
+    };
+
+    asks setupCtx_repo_Charon >>= \case {
+      Nothing -> callMake "setup-charon";
+      Just charonRepo -> liftIO $ do {
+        putStrLn $ "Setting up Charon from repository: " ++ charonRepo;
+        createFileLink (".." </> "charon") (path </> "eurydice" </> "charon");
+        callCommand "opam install --deps-only .";
+        callMake "test"
+      }
+    };
+
+    liftIO $ callMake "setup-libcrux";
+
+    liftIO $ callMake "test";
+    liftIO $ putStrLn "Eurydice setup completed."
+  }
+
+checkAddOfficialRemote :: MonadIO m => String -> String -> m ()
+checkAddOfficialRemote repoUrl officialRepo
+  | repoUrl == officialRepo ||
+    repoUrl == officialRepo ++ ".git" = liftIO $ do
+    putStrLn "Origin is official, renaming it to upstream."
+    callCommand "git remote rename origin upstream"
+  | otherwise = liftIO $ do
+    putStrLn $ "Adding official upstream: " ++ repoUrl
+    callCommand $ unwords
+      [ "git remote add upstream"
+      , shellEscape officialRepo
+      ]
+
+runSetup_Charon :: (SetupCtx a, MonadIO m, MonadReader a m) => m ()
+runSetup_Charon = asks setupCtx_repo_Charon >>= \case
+  Nothing -> do liftIO $ putStrLn "Charon setup skipped."
+  Just charonRepo -> do {
+    path <- asks setupCtx_ABSpath;
+    liftIO $ do {
+      putStrLn $ "Setting up Charon from repository: " ++ charonRepo;
+      callCommand $ unwords
+        [ "git clone"
+        , shellEscape charonRepo
+        , shellEscape (path </> "charon")
+        ];
+      setCurrentDirectory (path </> "charon")
+    };
+
+    checkAddOfficialRemote charonRepo defaultParam_Charon_OfficialRepo;
+
+    asks setupCtx_repo_Hax >>= \case {
+      Nothing -> callMake "setup-hax";
+      Just _ -> asks setupCtx_forceHaxSetupInCharon >>= \case {
+        True -> liftIO $ do {
+          undefined "TODO: Implement Hax setup"
+        };
+        False -> liftIO $ putStrLn "Do not forget to go to charon/charon/Cargo.toml and set the hax link to the dev version. Or, use `--force` to let this script do it for you (please mark `--UNSAFE` to confirm this)."
+      }
+    };
+
+    liftIO $ callMake "test";
+    liftIO $ putStrLn "Charon setup completed."
+  }
 
 runWithSubcommand :: (MonadWriter [String] m, MonadError String m, MonadIO m) => [Char] -> [String] -> m ()
 runWithSubcommand subCmd args = case fmap toLower subCmd of

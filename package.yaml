@@ -27,6 +27,7 @@ dependencies:
 - posix-escape
 - process
 - filepath
+- directory
 
 ghc-options:
 - -Wall
